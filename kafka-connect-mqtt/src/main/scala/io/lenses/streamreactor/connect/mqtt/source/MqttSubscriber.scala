@@ -16,6 +16,7 @@
 package io.lenses.streamreactor.connect.mqtt.source
 
 import com.typesafe.scalalogging.StrictLogging
+import io.lenses.streamreactor.connect.mqtt.config.MqttConfigConstants
 import org.apache.kafka.connect.errors.ConnectException
 import org.eclipse.paho.client.mqttv3.IMqttClient
 import org.eclipse.paho.client.mqttv3.MqttClient
@@ -37,6 +38,7 @@ private[source] final class MqttSubscriber(
   requestedQos:       Int,
   subscribeTimeoutMs: Long,
   fatalError:         AtomicReference[Throwable],
+  requireQos1Grant:   Boolean = false,
 ) extends StrictLogging {
 
   private val subscribeExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable =>
@@ -125,6 +127,11 @@ private[source] final class MqttSubscriber(
     topics.zip(grantedQos).foreach {
       case (topic, granted) if granted == MqttSubscriber.SubAckFailure =>
         throw new ConnectException(s"MQTT broker rejected subscription to topic [$topic] (SUBACK 0x80)")
+      case (topic, granted) if requireQos1Grant && granted < 1 =>
+        throw new ConnectException(
+          s"MQTT broker downgraded subscription to topic [$topic] to QoS $granted; " +
+            s"${MqttConfigConstants.MANUAL_ACKS_CONFIG}=true requires granted QoS 1",
+        )
       case _ =>
     }
 
