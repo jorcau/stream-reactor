@@ -20,6 +20,7 @@ import io.lenses.streamreactor.connect.converters.source.Converter
 import io.lenses.streamreactor.connect.mqtt.config.MqttSourceSettings
 import com.typesafe.scalalogging.StrictLogging
 import org.apache.kafka.common.config.ConfigException
+import org.apache.kafka.connect.errors.ConnectException
 import org.apache.kafka.connect.source.SourceRecord
 import org.eclipse.paho.client.mqttv3._
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
@@ -28,13 +29,17 @@ import java.util
 import java.util.Base64
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import scala.jdk.CollectionConverters.ListHasAsScala
 
 class MqttManager private[source] (
-  connectionFn:  MqttSourceSettings => MqttConnectOptions,
-  convertersMap: Map[String, Converter],
-  settings:      MqttSourceSettings,
-  clientFactory: (String, String) => IMqttClient,
+  connectionFn:       MqttSourceSettings => MqttConnectOptions,
+  convertersMap:      Map[String, Converter],
+  settings:           MqttSourceSettings,
+  clientFactory:      (String, String) => IMqttClient,
+  subscribeTimeoutMs: Long = MqttSubscriber.DefaultSubscribeTimeout,
 ) extends AutoCloseable
     with StrictLogging
     with MqttCallbackExtended {
@@ -48,16 +53,28 @@ class MqttManager private[source] (
     convertersMap,
     settings,
     (serverUri, clientId) => new MqttClient(serverUri, clientId, new MemoryPersistence()),
+    MqttSubscriber.DefaultSubscribeTimeout,
   )
 
   private val kcqlArray = settings.kcql.map(Kcql.parse)
 
-  // This queue is used in messageArrived() callback of MqttClient, hence instantiation should be prior to MqttClient.
-  private val queue            = new LinkedBlockingQueue[SourceRecord]()
-  private val sourceToTopicMap = kcqlArray.map(c => c.getSource -> c).toMap
+  // These structures are used in callbacks of MqttClient, hence instantiation must precede MqttClient.
+  private val queue             = new LinkedBlockingQueue[SourceRecord]()
+  private val closing           = new AtomicBoolean(false)
+  private val connectGeneration = new AtomicLong(0L)
+  private val fatalError        = new AtomicReference[Throwable](null)
+  private val stateLock         = new AnyRef
+  private val sourceToTopicMap  = kcqlArray.map(c => c.getSource -> c).toMap
   require(kcqlArray.nonEmpty, s"Invalid $kcqlArray parameter. At least one statement needs to be provided")
   private val regexMap = kcqlArray.filter(_.getWithRegex != null).map(k => k -> k.getWithRegex.r).toMap
   private val options  = connectionFn(settings)
+  private val subscriber = new MqttSubscriber(
+    clientId           = settings.clientId,
+    topics             = sourceToTopicMap.keySet.toArray,
+    requestedQos       = settings.mqttQualityOfService,
+    subscribeTimeoutMs = subscribeTimeoutMs,
+    fatalError         = fatalError,
+  )
 
   private val managedClient = new ManagedMqttClient(createMqttClient())
   private val client        = managedClient.client
@@ -69,12 +86,19 @@ class MqttManager private[source] (
     logger.info(s"Connected to ${settings.connection} as ${settings.clientId}")
   } catch {
     case t: Throwable =>
+      subscriber.shutdownNow()
       managedClient.closeBestEffort()
       throw t
   }
 
-  override def close(): Unit =
+  override def close(): Unit = {
+    stateLock.synchronized {
+      closing.set(true)
+      connectGeneration.incrementAndGet()
+    }
+    subscriber.shutdownNow()
     managedClient.closeStrict()
+  }
 
   override def deliveryComplete(token: IMqttDeliveryToken): Unit = {}
 
@@ -164,28 +188,42 @@ class MqttManager private[source] (
     }
   }
 
-  override def connectionLost(cause: Throwable): Unit =
+  override def connectionLost(cause: Throwable): Unit = {
+    stateLock.synchronized {
+      connectGeneration.incrementAndGet()
+    }
     logger.warn("Connection lost. Re-connecting is set to true", cause)
+  }
 
-  def getRecords(target: util.Collection[SourceRecord]): Int =
+  private def checkFatalError(): Unit =
+    Option(fatalError.get()).foreach { err =>
+      throw new ConnectException("MQTT source manager encountered a fatal error", err)
+    }
+
+  def getRecords(target: util.Collection[SourceRecord]): Int = {
+    checkFatalError()
     Option(queue.poll(settings.pollingTimeout.toLong, TimeUnit.MILLISECONDS)) match {
       case Some(x) =>
         target.add(x)
         queue.drainTo(target) + 1
       case None =>
+        checkFatalError()
         0
     }
+  }
 
   override def connectComplete(reconnect: Boolean, serverURI: String): Unit = {
-    val topic = sourceToTopicMap.keySet.toArray
-    val qos   = Array.fill(sourceToTopicMap.keySet.size)(settings.mqttQualityOfService)
-
-    if (reconnect)
-      logger.warn(s"Reconnected. Resubscribing to topic $topic...")
-    client.subscribe(topic, qos)
-    if (reconnect)
-      logger.warn(s"Resubscribed to topic $topic with QoS $qos")
-    else logger.info(s"Subscribed to topic $topic with QoS $qos")
+    if (closing.get()) return
+    val gen = connectGeneration.get()
+    subscriber.submit(
+      targetClient         = client,
+      isReconnect          = reconnect,
+      allowTimeoutRecovery = false,
+      stateLock            = stateLock,
+      isStillCurrentLocked = () => !closing.get() && gen == connectGeneration.get(),
+      onSubscribeSuccess   = () => (),
+      onTransientFailure   = () => (),
+    )
   }
 }
 
