@@ -17,6 +17,8 @@ package io.lenses.streamreactor.connect.mqtt.config
 
 import io.lenses.streamreactor.connect.converters.source.AvroConverter
 import io.lenses.streamreactor.connect.converters.source.BytesConverter
+import io.lenses.streamreactor.connect.mqtt.sink.MqttSinkConnector
+import io.lenses.streamreactor.connect.mqtt.source.MqttSourceConnector
 import org.apache.kafka.common.config.ConfigException
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -53,6 +55,83 @@ class MqttSourceSettingsTest extends AnyWordSpec with Matchers {
       settings.connectionTimeout shouldBe 1000
       settings.pollingTimeout shouldBe 500
       settings.connection shouldBe "mqtt://localhost:61612?wireFormat.maxFrameSize=100000"
+      settings.processDuplicates shouldBe false
+      settings.manualAcks shouldBe false
+    }
+
+    "not leak source-only manualAcks config into MqttSinkConnector or sink-only config into MqttSourceConnector" in {
+      val sourceNames = new MqttSourceConnector().config().names()
+      val sinkNames   = new MqttSinkConnector().config().names()
+
+      sourceNames.contains(MqttConfigConstants.MANUAL_ACKS_CONFIG) shouldBe true
+      sinkNames.contains(MqttConfigConstants.MANUAL_ACKS_CONFIG) shouldBe false
+      sourceNames.contains(MqttConfigConstants.ERROR_POLICY) shouldBe false
+      sinkNames.contains(MqttConfigConstants.ERROR_POLICY) shouldBe true
+    }
+
+    "preserve empty string client ID when manualAcks is false" in {
+      val settings = MqttSourceSettings {
+        MqttSourceConfig(
+          Map(
+            MqttConfigConstants.HOSTS_CONFIG     -> "mqtt://localhost:61612",
+            MqttConfigConstants.KCQL_CONFIG      -> "INSERT INTO kTopic SELECT * FROM mqttSource",
+            MqttConfigConstants.QS_CONFIG        -> "1",
+            MqttConfigConstants.CLIENT_ID_CONFIG -> "",
+          ),
+        )
+      }
+
+      settings.clientId shouldBe ""
+    }
+
+    "allow enabling manualAcks with QoS 1" in {
+      val settings = MqttSourceSettings {
+        MqttSourceConfig(
+          Map(
+            MqttConfigConstants.HOSTS_CONFIG         -> "mqtt://localhost:61612",
+            MqttConfigConstants.KCQL_CONFIG          -> "INSERT INTO kTopic SELECT * FROM mqttSource",
+            MqttConfigConstants.QS_CONFIG            -> "1",
+            MqttConfigConstants.CLEAN_SESSION_CONFIG -> "false",
+            MqttConfigConstants.CLIENT_ID_CONFIG     -> "stable-client",
+            MqttConfigConstants.PROCESS_DUPES_CONFIG -> "true",
+            MqttConfigConstants.MANUAL_ACKS_CONFIG   -> "true",
+          ),
+        )
+      }
+
+      settings.manualAcks shouldBe true
+      settings.processDuplicates shouldBe true
+      settings.cleanSession shouldBe false
+    }
+
+    "throw a config exception if manualAcks is enabled with QoS 0" in {
+      intercept[ConfigException] {
+        MqttSourceSettings(
+          MqttSourceConfig(
+            Map(
+              MqttConfigConstants.HOSTS_CONFIG       -> "mqtt://localhost:61612",
+              MqttConfigConstants.KCQL_CONFIG        -> "INSERT INTO kTopic SELECT * FROM mqttSource",
+              MqttConfigConstants.QS_CONFIG          -> "0",
+              MqttConfigConstants.MANUAL_ACKS_CONFIG -> "true",
+            ),
+          ),
+        )
+      }
+    }
+
+    "throw a config exception if manualAcks is enabled with QoS 2" in {
+      intercept[ConfigException] {
+        MqttSourceSettings(
+          MqttSourceConfig(
+            Map(
+              MqttConfigConstants.HOSTS_CONFIG       -> "mqtt://localhost:61612",
+              MqttConfigConstants.KCQL_CONFIG        -> "INSERT INTO kTopic SELECT * FROM mqttSource",
+              MqttConfigConstants.QS_CONFIG          -> "2",
+              MqttConfigConstants.MANUAL_ACKS_CONFIG -> "true",
+            ),
+          ),
+        )
+      }
     }
 
     "converted defaults to BytesConverter if not provided" in {

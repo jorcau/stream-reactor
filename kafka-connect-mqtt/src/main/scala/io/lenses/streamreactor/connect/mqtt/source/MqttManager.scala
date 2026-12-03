@@ -35,11 +35,12 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.jdk.CollectionConverters.ListHasAsScala
 
 class MqttManager private[source] (
-  connectionFn:       MqttSourceSettings => MqttConnectOptions,
-  convertersMap:      Map[String, Converter],
-  settings:           MqttSourceSettings,
-  clientFactory:      (String, String) => IMqttClient,
-  subscribeTimeoutMs: Long = MqttSubscriber.DefaultSubscribeTimeout,
+  connectionFn:            MqttSourceSettings => MqttConnectOptions,
+  convertersMap:           Map[String, Converter],
+  settings:                MqttSourceSettings,
+  clientFactory:           (String, String) => IMqttClient,
+  initialReconnectDelayMs: Long = ManualAckSessionController.DefaultInitialReconnectDelayMs,
+  subscribeTimeoutMs:      Long = MqttSubscriber.DefaultSubscribeTimeout,
 ) extends AutoCloseable
     with StrictLogging
     with MqttCallbackExtended {
@@ -53,6 +54,7 @@ class MqttManager private[source] (
     convertersMap,
     settings,
     (serverUri, clientId) => new MqttClient(serverUri, clientId, new MemoryPersistence()),
+    ManualAckSessionController.DefaultInitialReconnectDelayMs,
     MqttSubscriber.DefaultSubscribeTimeout,
   )
 
@@ -67,38 +69,79 @@ class MqttManager private[source] (
   private val sourceToTopicMap  = kcqlArray.map(c => c.getSource -> c).toMap
   require(kcqlArray.nonEmpty, s"Invalid $kcqlArray parameter. At least one statement needs to be provided")
   private val regexMap = kcqlArray.filter(_.getWithRegex != null).map(k => k -> k.getWithRegex.r).toMap
-  private val options  = connectionFn(settings)
+  private val options = {
+    val opts = connectionFn(settings)
+    if (settings.manualAcks) {
+      // With manual ACKs enabled, reconnects are managed per connection using a fresh IMqttClient and
+      // callback session so delayed callbacks from a dead connection can never enter a new session.
+      opts.setAutomaticReconnect(false)
+    }
+    opts
+  }
   private val subscriber = new MqttSubscriber(
     clientId           = settings.clientId,
     topics             = sourceToTopicMap.keySet.toArray,
     requestedQos       = settings.mqttQualityOfService,
     subscribeTimeoutMs = subscribeTimeoutMs,
     fatalError         = fatalError,
+    requireQos1Grant   = settings.manualAcks,
   )
 
-  private val managedClient = new ManagedMqttClient(createMqttClient())
-  private val client        = managedClient.client
-  client.setCallback(this)
+  // Assign legacyClient BEFORE registering callbacks and connecting so connectComplete() never sees an uninitialized field.
+  private val legacyClient: Option[ManagedMqttClient] =
+    if (settings.manualAcks) None else Some(new ManagedMqttClient(createMqttClient()))
 
-  try {
-    logger.info(s"Connecting to ${settings.connection}")
-    client.connect(options)
-    logger.info(s"Connected to ${settings.connection} as ${settings.clientId}")
-  } catch {
-    case t: Throwable =>
-      subscriber.shutdownNow()
-      managedClient.closeBestEffort()
-      throw t
-  }
-
-  override def close(): Unit = {
-    stateLock.synchronized {
-      closing.set(true)
-      connectGeneration.incrementAndGet()
+  private val manualAckController: Option[ManualAckSessionController] =
+    if (settings.manualAcks) {
+      Some(
+        new ManualAckSessionController(
+          settings                = settings,
+          options                 = options,
+          createClient            = () => createMqttClient(),
+          subscriber              = subscriber,
+          queue                   = queue,
+          fatalError              = fatalError,
+          resolveConverter        = resolveMessageConverter,
+          initialReconnectDelayMs = initialReconnectDelayMs,
+        ),
+      )
+    } else {
+      None
     }
-    subscriber.shutdownNow()
-    managedClient.closeStrict()
+
+  manualAckController match {
+    case Some(controller) =>
+      controller.start()
+    case None =>
+      val managed = legacyClient.get
+      managed.client.setCallback(this)
+      try {
+        logger.info(s"Connecting to ${settings.connection}")
+        managed.client.connect(options)
+        logger.info(s"Connected to ${settings.connection} as ${settings.clientId}")
+      } catch {
+        case t: Throwable =>
+          subscriber.shutdownNow()
+          managed.closeBestEffort()
+          throw t
+      }
   }
+
+  override def close(): Unit =
+    manualAckController match {
+      case Some(controller) =>
+        controller.close()
+      case None =>
+        stateLock.synchronized {
+          closing.set(true)
+          connectGeneration.incrementAndGet()
+        }
+        subscriber.shutdownNow()
+        legacyClient.foreach(_.closeStrict())
+    }
+
+  def acknowledge(record: SourceRecord): Unit =
+    manualAckController.foreach(_.acknowledge(record))
 
   override def deliveryComplete(token: IMqttDeliveryToken): Unit = {}
 
@@ -119,14 +162,7 @@ class MqttManager private[source] (
     regexMap.get(kcql).map(r => r.pattern.matcher(topic).matches())
       .getOrElse(compareTopic(topic, kcql.getSource))
 
-  override def messageArrived(topic: String, message: MqttMessage): Unit = {
-    if (settings.logMessageReceived) {
-      val msg = new String(Base64.getEncoder.encode(message.getPayload))
-      logger.debug(
-        s"Message received on topic [$topic]. Message id =[${message.getId}] , isDuplicate=${message.isDuplicate}, payload=$msg",
-      )
-    }
-
+  private def resolveMessageConverter(topic: String): MqttMessage => Option[SourceRecord] = {
     val matched = sourceToTopicMap
       .filter(t => checkTopic(topic, t._2))
       .map(t => t._2.getSource)
@@ -149,51 +185,74 @@ class MqttManager private[source] (
       throw new RuntimeException(s"$wildcard topic is missing the converter instance."),
     )
 
-    // is we are dealing with avro we need the wildcard to lookup the avro schema
+    // if we are dealing with avro we need the wildcard to lookup the avro schema
     val sourceTopic = if (settings.avro) wildcard else topic
+    val keys = Option(kcql.getWithKeys).map { l =>
+      val scalaList: Seq[String] = l.asScala.toSeq
+      scalaList
+    }.getOrElse(Seq.empty[String])
 
-    if (!message.isDuplicate || (settings.processDuplicates && message.isDuplicate)) {
-      try {
-        val keys = Option(kcql.getWithKeys).map { l =>
-          val scalaList: Seq[String] = l.asScala.toSeq
-          scalaList
-        }.getOrElse(Seq.empty[String])
-        Option(converter.convert(kafkaTopic,
-                                 sourceTopic,
-                                 message.getId.toString,
-                                 message.getPayload,
-                                 keys,
-                                 kcql.getKeyDelimeter,
-        )) match {
-          case Some(record) =>
-            queue.add(record)
-            message.setRetained(false)
-          //message.setPayload(Array.empty)
-          case None =>
-            logger.warn(
-              s"Error converting message with id:${message.getId} on topic:$topic. 'null' record returned by converter",
-            )
-            if (settings.throwOnConversion)
-              throw new RuntimeException(
-                s"Error converting message with id:${message.getId} on topic:$topic. 'null' record returned by converter",
-              )
+    (message: MqttMessage) =>
+      Option(
+        converter.convert(
+          kafkaTopic,
+          sourceTopic,
+          message.getId.toString,
+          message.getPayload,
+          keys,
+          kcql.getKeyDelimeter,
+        ),
+      )
+  }
+
+  override def messageArrived(topic: String, message: MqttMessage): Unit =
+    manualAckController match {
+      case Some(controller) =>
+        controller.messageArrived(topic, message)
+      case None =>
+        if (settings.logMessageReceived) {
+          val msg = new String(Base64.getEncoder.encode(message.getPayload))
+          logger.debug(
+            s"Message received on topic [$topic]. Message id =[${message.getId}] , isDuplicate=${message.isDuplicate}, payload=$msg",
+          )
         }
 
-      } catch {
-        case e: Exception =>
-          logger.error(s"Error handling message with id:${message.getId} on topic:$topic", e)
-          if (settings.throwOnConversion) throw e
-          else logger.warn(s"Error is handled. Message will be lost! Id = ${message.getId} on topic=$topic")
-      }
-    }
-  }
+        val convert = resolveMessageConverter(topic)
 
-  override def connectionLost(cause: Throwable): Unit = {
-    stateLock.synchronized {
-      connectGeneration.incrementAndGet()
+        if (!message.isDuplicate || (settings.processDuplicates && message.isDuplicate)) {
+          try {
+            convert(message) match {
+              case Some(record) =>
+                queue.add(record)
+                message.setRetained(false)
+              case None =>
+                logger.warn(
+                  s"Error converting message with id:${message.getId} on topic:$topic. 'null' record returned by converter",
+                )
+                if (settings.throwOnConversion)
+                  throw new RuntimeException(
+                    s"Error converting message with id:${message.getId} on topic:$topic. 'null' record returned by converter",
+                  )
+            }
+          } catch {
+            case e: Exception =>
+              logger.error(s"Error handling message with id:${message.getId} on topic:$topic", e)
+              if (settings.throwOnConversion) throw e
+              else logger.warn(s"Error is handled. Message will be lost! Id = ${message.getId} on topic=$topic")
+          }
+        }
     }
-    logger.warn("Connection lost. Re-connecting is set to true", cause)
-  }
+
+  override def connectionLost(cause: Throwable): Unit =
+    manualAckController match {
+      case Some(controller) =>
+        controller.connectionLost(cause)
+      case None =>
+        stateLock.synchronized {
+          connectGeneration.incrementAndGet()
+        }
+        logger.warn("Connection lost. Re-connecting is set to true", cause)
+    }
 
   private def checkFatalError(): Unit =
     Option(fatalError.get()).foreach { err =>
@@ -212,19 +271,25 @@ class MqttManager private[source] (
     }
   }
 
-  override def connectComplete(reconnect: Boolean, serverURI: String): Unit = {
-    if (closing.get()) return
-    val gen = connectGeneration.get()
-    subscriber.submit(
-      targetClient         = client,
-      isReconnect          = reconnect,
-      allowTimeoutRecovery = false,
-      stateLock            = stateLock,
-      isStillCurrentLocked = () => !closing.get() && gen == connectGeneration.get(),
-      onSubscribeSuccess   = () => (),
-      onTransientFailure   = () => (),
-    )
-  }
+  override def connectComplete(reconnect: Boolean, serverURI: String): Unit =
+    manualAckController match {
+      case Some(controller) =>
+        controller.connectComplete(reconnect, serverURI)
+      case None =>
+        if (closing.get()) return
+        val gen = connectGeneration.get()
+        legacyClient.foreach { managed =>
+          subscriber.submit(
+            targetClient         = managed.client,
+            isReconnect          = reconnect,
+            allowTimeoutRecovery = false,
+            stateLock            = stateLock,
+            isStillCurrentLocked = () => !closing.get() && gen == connectGeneration.get(),
+            onSubscribeSuccess   = () => (),
+            onTransientFailure   = () => (),
+          )
+        }
+    }
 }
 
 object MqttManager {
