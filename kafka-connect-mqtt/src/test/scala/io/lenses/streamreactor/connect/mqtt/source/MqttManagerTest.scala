@@ -15,11 +15,56 @@
  */
 package io.lenses.streamreactor.connect.mqtt.source
 
+import io.lenses.kcql.Kcql
+import io.lenses.streamreactor.connect.converters.source.BytesConverter
+import io.lenses.streamreactor.connect.converters.source.Converter
+import io.lenses.streamreactor.connect.mqtt.config.MqttSourceSettings
+import org.eclipse.paho.client.mqttv3.IMqttClient
+import org.eclipse.paho.client.mqttv3.MqttConnectOptions
+import org.eclipse.paho.client.mqttv3.MqttException
+import org.mockito.MockitoSugar
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
-import io.lenses.kcql.Kcql
 
-class MqttManagerTest extends AnyWordSpec with Matchers {
+class MqttManagerTest extends AnyWordSpec with Matchers with MockitoSugar {
+
+  private def buildSettings(
+    source:            String  = "/test/topic",
+    target:            String  = "kafka_topic",
+    qos:               Int     = 1,
+    throwOnConversion: Boolean = true,
+    processDuplicates: Boolean = false,
+  ): MqttSourceSettings =
+    MqttSourceSettings(
+      connection           = "tcp://localhost:1883",
+      user                 = None,
+      password             = None,
+      clientId             = "test-client-id",
+      sourcesToConverters  = Map(source -> classOf[BytesConverter].getCanonicalName),
+      throwOnConversion    = throwOnConversion,
+      kcql                 = Array(s"INSERT INTO $target SELECT * FROM $source"),
+      mqttQualityOfService = qos,
+      connectionTimeout    = 1000,
+      pollingTimeout       = 50,
+      cleanSession         = false,
+      keepAliveInterval    = 1000,
+      sslCACertFile        = None,
+      sslCertFile          = None,
+      sslCertKeyFile       = None,
+      processDuplicates    = processDuplicates,
+    )
+
+  private def newManager(
+    client:        IMqttClient,
+    settings:      MqttSourceSettings     = buildSettings(),
+    convertersMap: Map[String, Converter] = Map("/test/topic" -> new BytesConverter),
+  ): MqttManager =
+    new MqttManager(
+      _ => new MqttConnectOptions(),
+      convertersMap,
+      settings,
+      (_, _) => client,
+    )
 
   "The MqttManager" when {
     "calling remplaceSlashes" should {
@@ -89,6 +134,48 @@ class MqttManagerTest extends AnyWordSpec with Matchers {
           case (kcql: Kcql, source: String, expected: String) =>
             MqttManager.replaceSlashes(kcql, source) should equal(expected)
         }
+      }
+    }
+
+    "closing" should {
+      "always close the Paho client even when disconnect() throws MqttException" in {
+        val client = mock[IMqttClient]
+        doThrow(new MqttException(MqttException.REASON_CODE_CLIENT_NOT_CONNECTED.toInt)).when(client).disconnect(5000)
+
+        val manager = newManager(client)
+        noException should be thrownBy manager.close()
+
+        verify(client).disconnect(5000)
+        verify(client).close()
+      }
+
+      "attempt disconnectForcibly and retry close when client.close() throws MqttException" in {
+        val client = mock[IMqttClient]
+        doThrow(new MqttException(MqttException.REASON_CODE_CONNECT_IN_PROGRESS.toInt))
+          .doNothing()
+          .when(client)
+          .close()
+
+        val manager = newManager(client)
+        noException should be thrownBy manager.close()
+
+        verify(client).disconnect(5000)
+        verify(client).disconnectForcibly(0, 1000)
+        verify(client, times(2)).close()
+      }
+
+      "propagate terminal MqttException if final close() retry fails" in {
+        val client = mock[IMqttClient]
+        doThrow(new MqttException(MqttException.REASON_CODE_CONNECT_IN_PROGRESS.toInt)).when(client).close()
+
+        val manager = newManager(client)
+        intercept[MqttException] {
+          manager.close()
+        }
+
+        verify(client).disconnect(5000)
+        verify(client).disconnectForcibly(0, 1000)
+        verify(client, times(2)).close()
       }
     }
   }

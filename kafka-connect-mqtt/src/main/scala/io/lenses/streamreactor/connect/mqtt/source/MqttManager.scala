@@ -30,13 +30,26 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters.ListHasAsScala
 
-class MqttManager(
+class MqttManager private[source] (
   connectionFn:  MqttSourceSettings => MqttConnectOptions,
   convertersMap: Map[String, Converter],
   settings:      MqttSourceSettings,
+  clientFactory: (String, String) => IMqttClient,
 ) extends AutoCloseable
     with StrictLogging
     with MqttCallbackExtended {
+
+  def this(
+    connectionFn:  MqttSourceSettings => MqttConnectOptions,
+    convertersMap: Map[String, Converter],
+    settings:      MqttSourceSettings,
+  ) = this(
+    connectionFn,
+    convertersMap,
+    settings,
+    (serverUri, clientId) => new MqttClient(serverUri, clientId, new MemoryPersistence()),
+  )
+
   private val kcqlArray = settings.kcql.map(Kcql.parse)
 
   // This queue is used in messageArrived() callback of MqttClient, hence instantiation should be prior to MqttClient.
@@ -46,23 +59,28 @@ class MqttManager(
   private val regexMap = kcqlArray.filter(_.getWithRegex != null).map(k => k -> k.getWithRegex.r).toMap
   private val options  = connectionFn(settings)
 
-  private val client = createMqttClient()
+  private val managedClient = new ManagedMqttClient(createMqttClient())
+  private val client        = managedClient.client
   client.setCallback(this)
 
-  logger.info(s"Connecting to ${settings.connection}")
-  client.connect(options)
-  logger.info(s"Connected to ${settings.connection} as ${settings.clientId}")
-
-  override def close(): Unit = {
-    client.disconnect(5000)
-    client.close()
+  try {
+    logger.info(s"Connecting to ${settings.connection}")
+    client.connect(options)
+    logger.info(s"Connected to ${settings.connection} as ${settings.clientId}")
+  } catch {
+    case t: Throwable =>
+      managedClient.closeBestEffort()
+      throw t
   }
+
+  override def close(): Unit =
+    managedClient.closeStrict()
 
   override def deliveryComplete(token: IMqttDeliveryToken): Unit = {}
 
-  private def createMqttClient(): MqttClient = {
+  private def createMqttClient(): IMqttClient = {
     val servers = settings.connection.split(',').map(_.trim).filter(_.nonEmpty)
-    new MqttClient(servers.head, settings.clientId, new MemoryPersistence())
+    clientFactory(servers.head, settings.clientId)
   }
 
   private def compareTopic(actualTopic: String, subscribedTopic: String): Boolean =
