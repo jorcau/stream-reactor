@@ -328,6 +328,84 @@ class MqttManagerIT extends AnyWordSpec with ForAllTestContainer with Matchers w
 
     }
 
+    "redeliver unacknowledged QoS 1 messages after stop and restart when manualAcks is enabled" in {
+      val source           = "/mqttRedeliverTopic"
+      val target           = "kafkaTopic"
+      val sourcesToConvMap = Map(source -> new BytesConverter)
+      val persistentId     = s"MqttManagerRedeliver-${UUID.randomUUID()}"
+      val settings = MqttSourceSettings(
+        getMqttConnectionUrl,
+        None,
+        None,
+        persistentId,
+        sourcesToConvMap.map { case (k, v) => k -> v.getClass.getCanonicalName },
+        throwOnConversion = true,
+        Array(s"INSERT INTO $target SELECT * FROM $source"),
+        qs,
+        connectionTimeout,
+        pollingTimeout,
+        cleanSession = false,
+        keepAlive,
+        None,
+        None,
+        None,
+        processDuplicates = true,
+        manualAcks        = true,
+      )
+
+      def pollUntil(
+        manager:       MqttManager,
+        expectedCount: Int,
+        timeoutMs:     Long = 10000L,
+      ): util.LinkedList[SourceRecord] = {
+        val collected = new util.LinkedList[SourceRecord]()
+        val deadline  = System.currentTimeMillis() + timeoutMs
+        while (collected.size() < expectedCount && System.currentTimeMillis() < deadline) {
+          val _ = manager.getRecords(collected)
+        }
+        collected
+      }
+
+      val managerBeforeStop = new MqttManager(MqttClientConnectionFn.apply, sourcesToConvMap, settings)
+      try {
+        // Wait until subscription is active by publishing a probe message and confirming receipt.
+        val deadline = System.currentTimeMillis() + 10000L
+        var ready    = false
+        while (!ready && System.currentTimeMillis() < deadline) {
+          publishMessage(source, "ready-probe".getBytes)
+          val probe = new util.LinkedList[SourceRecord]()
+          if (managerBeforeStop.getRecords(probe) > 0) {
+            probe.asScala.foreach(managerBeforeStop.acknowledge)
+            ready = true
+          }
+        }
+        ready shouldBe true
+
+        publishMessage(source, "acked-before-stop".getBytes)
+        publishMessage(source, "unacked-before-stop".getBytes)
+
+        val recordsBeforeStop = pollUntil(managerBeforeStop, expectedCount = 2)
+        recordsBeforeStop.size() shouldBe 2
+
+        // Acknowledge only the first record; leave the second unacknowledged when stopping.
+        managerBeforeStop.acknowledge(recordsBeforeStop.get(0))
+        Thread.sleep(500)
+      } finally {
+        managerBeforeStop.close()
+      }
+
+      val managerAfterRestart = new MqttManager(MqttClientConnectionFn.apply, sourcesToConvMap, settings)
+      try {
+        val recordsAfterRestart = pollUntil(managerAfterRestart, expectedCount = 1)
+        recordsAfterRestart.size() shouldBe 1
+        recordsAfterRestart.get(0).topic() shouldBe target
+        recordsAfterRestart.get(0).value() shouldBe "unacked-before-stop".getBytes
+        managerAfterRestart.acknowledge(recordsAfterRestart.get(0))
+      } finally {
+        managerAfterRestart.close()
+      }
+    }
+
     "handle each mqtt source based on the converter" in {
       val source1 = "/mqttSource1"
       val source2 = "/mqttSource2"
