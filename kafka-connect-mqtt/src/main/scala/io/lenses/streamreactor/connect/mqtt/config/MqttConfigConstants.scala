@@ -146,4 +146,10 @@ object MqttConfigConstants {
     "Process MQTT messages that are marked as duplicates"
   val PROCESS_DUPES_DISPLAY = "Process Duplicates"
 
+  val MANUAL_ACKS_CONFIG = s"$CONNECTOR_PREFIX.manual.acks"
+  val MANUAL_ACKS_DOC =
+    "Enable manual MQTT acknowledgements for QoS 1 so PUBACK is deferred until Kafka Connect confirms delivery via SourceTask.commitRecord(). Requires connect.mqtt.service.quality=1 and publishers sending at QoS >= 1 (MQTT delivers at min(publishQoS, subscribeQoS)). For full at-least-once recovery across task stop, restart, or rebalance, also set connect.mqtt.clean=false, a fixed connect.mqtt.client.id, and connect.mqtt.process.duplicates=true."
+  val MANUAL_ACKS_DISPLAY = "Manual MQTT acknowledgements"
+  val MANUAL_ACKS_DEFAULT = false
+
 }

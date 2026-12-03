@@ -15,6 +15,7 @@
  */
 package io.lenses.streamreactor.connect.mqtt.config
 
+import com.typesafe.scalalogging.StrictLogging
 import io.lenses.streamreactor.connect.converters.source.BytesConverter
 import io.lenses.streamreactor.connect.converters.source.Converter
 import org.apache.kafka.common.config.ConfigException
@@ -45,6 +46,7 @@ case class MqttSourceSettings(
   logMessageReceived:   Boolean = false,
   avro:                 Boolean = false,
   processDuplicates:    Boolean = false,
+  manualAcks:           Boolean = MqttConfigConstants.MANUAL_ACKS_DEFAULT,
 ) {
 
   def asMap(): java.util.Map[String, String] = {
@@ -64,21 +66,22 @@ case class MqttSourceSettings(
     map.put(MqttConfigConstants.KCQL_CONFIG, kcql.mkString(";"))
     map.put(MqttConfigConstants.LOG_MESSAGE_ARRIVED_KEY, logMessageReceived.toString)
     map.put(MqttConfigConstants.PROCESS_DUPES_CONFIG, processDuplicates.toString)
+    map.put(MqttConfigConstants.MANUAL_ACKS_CONFIG, manualAcks.toString)
     map
   }
 }
 
-object MqttSourceSettings {
+object MqttSourceSettings extends StrictLogging {
   def apply(config: MqttSourceConfig): MqttSourceSettings = {
     def getFile(configKey: String) = Option(config.getString(configKey))
 
-    val kcql       = config.getKCQL
-    val kcqlStr    = config.getKCQL.map(_.getQuery).toArray
-    val user       = Some(config.getUsername)
-    val password   = Option(config.getSecret).map(_.value())
-    val connection = config.getHosts
-    val clientId =
-      Option(config.getString(MqttConfigConstants.CLIENT_ID_CONFIG)).getOrElse(MqttClient.generateClientId())
+    val kcql             = config.getKCQL
+    val kcqlStr          = config.getKCQL.map(_.getQuery).toArray
+    val user             = Some(config.getUsername)
+    val password         = Option(config.getSecret).map(_.value())
+    val connection       = config.getHosts
+    val configuredClient = Option(config.getString(MqttConfigConstants.CLIENT_ID_CONFIG))
+    val clientId         = configuredClient.getOrElse(MqttClient.generateClientId())
 
     val sslCACertFile  = getFile(MqttConfigConstants.SSL_CA_CERT_CONFIG)
     val sslCertFile    = getFile(MqttConfigConstants.SSL_CERT_CONFIG)
@@ -122,6 +125,41 @@ object MqttSourceSettings {
       throw new ConfigException(s"${MqttConfigConstants.QS_CONFIG} is not valid. Can be 0,1 or 2")
     }
 
+    val cleanSession      = config.getBoolean(MqttConfigConstants.CLEAN_SESSION_CONFIG)
+    val processDuplicates = config.getBoolean(MqttConfigConstants.PROCESS_DUPES_CONFIG)
+    val manualAcks        = config.getBoolean(MqttConfigConstants.MANUAL_ACKS_CONFIG)
+
+    if (manualAcks && qs != 1) {
+      throw new ConfigException(
+        s"${MqttConfigConstants.MANUAL_ACKS_CONFIG}=true is only supported with ${MqttConfigConstants.QS_CONFIG}=1 " +
+          s"(configured: $qs). QoS 0 does not use acknowledgements, and QoS 2 with in-memory client persistence " +
+          "cannot recover uncommitted deliveries after PUBREC across task restarts.",
+      )
+    }
+
+    if (manualAcks) {
+      if (cleanSession) {
+        logger.warn(
+          s"${MqttConfigConstants.MANUAL_ACKS_CONFIG}=true with ${MqttConfigConstants.CLEAN_SESSION_CONFIG}=true: " +
+            "the broker will discard queued and unacknowledged QoS 1 messages on disconnect. Set " +
+            s"${MqttConfigConstants.CLEAN_SESSION_CONFIG}=false for at-least-once recovery across restarts.",
+        )
+      }
+      if (!processDuplicates) {
+        logger.warn(
+          s"${MqttConfigConstants.MANUAL_ACKS_CONFIG}=true with ${MqttConfigConstants.PROCESS_DUPES_CONFIG}=false: " +
+            "QoS 1 DUP=1 redeliveries after reconnect or restart will be skipped and acknowledged. Set " +
+            s"${MqttConfigConstants.PROCESS_DUPES_CONFIG}=true for at-least-once recovery.",
+        )
+      }
+      if (configuredClient.forall(_.isEmpty)) {
+        logger.warn(
+          s"${MqttConfigConstants.MANUAL_ACKS_CONFIG}=true without an explicit non-empty ${MqttConfigConstants.CLIENT_ID_CONFIG}: " +
+            "persistent session resumption across restarts requires a fixed client ID.",
+        )
+      }
+    }
+
     val avro = if (config.getString(MqttConfigConstants.AVRO_CONVERTERS_SCHEMA_FILES).isEmpty) false else true
 
     MqttSourceSettings(
@@ -135,7 +173,7 @@ object MqttSourceSettings {
       qs,
       config.getInt(MqttConfigConstants.CONNECTION_TIMEOUT_CONFIG),
       config.getInt(MqttConfigConstants.POLLING_TIMEOUT_CONFIG),
-      config.getBoolean(MqttConfigConstants.CLEAN_SESSION_CONFIG),
+      cleanSession,
       config.getInt(MqttConfigConstants.KEEP_ALIVE_INTERVAL_CONFIG),
       sslCACertFile,
       sslCertFile,
@@ -144,7 +182,8 @@ object MqttSourceSettings {
       progressEnabled,
       config.getBoolean(MqttConfigConstants.LOG_MESSAGE_ARRIVED_KEY),
       avro              = avro,
-      processDuplicates = config.getBoolean(MqttConfigConstants.PROCESS_DUPES_CONFIG),
+      processDuplicates = processDuplicates,
+      manualAcks        = manualAcks,
     )
   }
 }

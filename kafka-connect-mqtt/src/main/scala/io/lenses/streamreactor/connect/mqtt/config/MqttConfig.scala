@@ -25,7 +25,7 @@ import org.apache.kafka.common.config.ConfigDef.Type
  * stream-reactor
  */
 object MqttConfig {
-  val config: ConfigDef = new ConfigDef()
+  def baseConfig(): ConfigDef = new ConfigDef()
     .define(
       MqttConfigConstants.HOSTS_CONFIG,
       Type.STRING,
@@ -191,11 +191,13 @@ object MqttConfig {
       ConfigDef.Width.MEDIUM,
       MqttConfigConstants.AVRO_CONVERTERS_SCHEMA_FILES,
     )
+
+  val config: ConfigDef = baseConfig()
 }
 
 object MqttSourceConfig {
-  val config = MqttConfig.config
-    //manager
+  val config: ConfigDef = MqttConfig.baseConfig()
+  //manager
     .define(
       MqttConfigConstants.POLLING_TIMEOUT_CONFIG,
       Type.INT,
@@ -240,6 +242,17 @@ object MqttSourceConfig {
       ConfigDef.Width.SHORT,
       MqttConfigConstants.PROCESS_DUPES_DISPLAY,
     )
+    .define(
+      MqttConfigConstants.MANUAL_ACKS_CONFIG,
+      Type.BOOLEAN,
+      MqttConfigConstants.MANUAL_ACKS_DEFAULT,
+      Importance.MEDIUM,
+      MqttConfigConstants.MANUAL_ACKS_DOC,
+      "Connection",
+      2,
+      ConfigDef.Width.SHORT,
+      MqttConfigConstants.MANUAL_ACKS_DISPLAY,
+    )
 }
 
 case class MqttSourceConfig(props: Map[String, String])
@@ -247,7 +260,7 @@ case class MqttSourceConfig(props: Map[String, String])
     with MqttConfigBase
 
 object MqttSinkConfig {
-  val config: ConfigDef = MqttConfig.config
+  val config: ConfigDef = MqttConfig.baseConfig()
     .define(
       MqttConfigConstants.ERROR_POLICY,
       Type.STRING,
